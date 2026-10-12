@@ -122,6 +122,12 @@ class PlayApp: BaseApp {
         if await VersionCheck.shared.checkNewVersion(myApp: self) { return false }
 
         settings.sync()
+
+        // Assemble PlugIns/localizations before signing so the seal covers the final bundle.
+        if hasPlayTools() {
+            try PlayTools.installPluginInIPA(url)
+        }
+
         if try !Entitlements.areEntitlementsValid(app: self) {
             sign()
         }
@@ -129,12 +135,12 @@ class PlayApp: BaseApp {
             try Shell.signApp(executable)
         }
 
-        // Wait for keychain unlock to finish before continuing.
+        // LaunchServices opens aliasURL. Rebuild after inject/sign so the copied
+        // Info.plist matches the sealed bundle (macOS 27 -54 / "open (null)").
+        removeAlias()
+        createAlias()
+
         await unlockKeyCover()
-        // If the app does not have PlayTools, do not install PlugIns.
-        if hasPlayTools() {
-            try PlayTools.installPluginInIPA(url)
-        }
         guard try PlayTools.isInstalled() else {
             Log.shared.error("PlayTools are not installed! Please move PlayCover.app into Applications!")
             return false
