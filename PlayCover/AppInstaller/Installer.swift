@@ -124,7 +124,7 @@ class Installer {
                             InstallPreferences.shared.useNativeMacOSScalingForNewApps
                     }
                     installedApp.applyNativeMacOSScaling()
-                    installedApp.sign()
+                    try installedApp.sign()
                 }
 
                 try ipa.removeQuarantine(finalURL)

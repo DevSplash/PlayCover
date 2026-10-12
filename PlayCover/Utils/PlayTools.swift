@@ -3,6 +3,7 @@
 //  PlayCover
 //
 
+import CryptoKit
 import Foundation
 import injection
 
@@ -85,7 +86,7 @@ class PlayTools {
             if result {
                 do {
                     let payload = exec.deletingLastPathComponent()
-                    try installPluginInIPA(payload)
+                    _ = try installPluginInIPA(payload)
 
                     let info = AppInfo(contentsOf: payload.appendingPathComponent("Info")
                                                           .appendingPathExtension("plist"))
@@ -99,13 +100,16 @@ class PlayTools {
         })
     }
 
-    static func installPluginInIPA(_ payload: URL) throws {
+    static func installPluginInIPA(_ payload: URL) throws -> Bool {
+        var changed = false
         let allFiles = try FileManager.default.contentsOfDirectory(
             at: bundledPlayToolsFramework, includingPropertiesForKeys: [])
         for localizationDirectory in allFiles where localizationDirectory.pathExtension == "lproj" {
-            _ = try copyAsset(target: payload,
-                              directoryName: localizationDirectory.lastPathComponent,
-                              component: "Playtools", pathExtension: "strings")
+            if try copyAsset(target: payload,
+                             directoryName: localizationDirectory.lastPathComponent,
+                             component: "Playtools", pathExtension: "strings") {
+                changed = true
+            }
         }
 
         let bundledPlayToolsResources = bundledPlayToolsFramework
@@ -116,17 +120,22 @@ class PlayTools {
             let allFiles = try FileManager.default.contentsOfDirectory(
                 at: bundledPlayToolsResources, includingPropertiesForKeys: [])
             for localizationDirectory in allFiles where localizationDirectory.pathExtension == "lproj" {
-                _ = try copyAsset(source: bundledPlayToolsResources,
-                                  target: payload,
-                                  directoryName: localizationDirectory.lastPathComponent,
-                                  component: "Playtools", pathExtension: "strings")
+                if try copyAsset(source: bundledPlayToolsResources,
+                                 target: payload,
+                                 directoryName: localizationDirectory.lastPathComponent,
+                                 component: "Playtools", pathExtension: "strings") {
+                    changed = true
+                }
             }
         }
 
-        try installComponentBundles(into: payload)
+        if try installComponentBundles(into: payload) {
+            changed = true
+        }
+        return changed
     }
 
-    static func installComponentBundles(into payload: URL) throws {
+    static func installComponentBundles(into payload: URL) throws -> Bool {
         let pluginsSource = bundledPlayToolsFramework.appendingPathComponent("PlugIns")
         let pluginsTarget = payload.appendingPathComponent("PlugIns")
         try FileManager.default.createDirectory(at: pluginsTarget, withIntermediateDirectories: true)
@@ -136,9 +145,24 @@ class PlayTools {
             .map { pluginsSource.appendingPathComponent($0) }
             .filter { $0.pathExtension == "bundle" }
 
+        var changed = false
         for bundleSource in bundles {
             let bundleTarget = pluginsTarget.appendingPathComponent(bundleSource.lastPathComponent)
-            if FileManager.default.fileExists(atPath: bundleTarget.path) {
+            let bundleName = bundleSource.lastPathComponent
+            let sourceFingerprint = try installImageFingerprint(of: bundleSource)
+            let installed = FileManager.default.fileExists(atPath: bundleTarget.path)
+            let installedFingerprint = installed ? try installImageFingerprint(of: bundleTarget) : nil
+            let record = recordedInstallRecord(payload: payload, bundleName: bundleName)
+            // Version is the signature-stable image of this bundle, not the path's cache entry.
+            // A valid signature is a separate check. Either failure reinstalls from the source.
+            let versionMatches = installedFingerprint != nil
+                && installedFingerprint == sourceFingerprint
+                && record?.source == sourceFingerprint
+                && record?.installed == installedFingerprint
+            if versionMatches && codeSignatureValid(bundleTarget) {
+                continue
+            }
+            if installed {
                 try FileManager.default.removeItem(at: bundleTarget)
             }
             try FileManager.default.copyItem(at: bundleSource, to: bundleTarget)
@@ -146,29 +170,114 @@ class PlayTools {
             _ = try Shell.run("/usr/bin/xattr", "-cr", bundleTarget.path)
             try bundleTarget.fixExecutable()
             try Shell.signMacho(bundleTarget)
+            let refreshed = try installImageFingerprint(of: bundleTarget)
+            try rememberInstallRecord(source: sourceFingerprint,
+                                     installed: refreshed,
+                                     payload: payload,
+                                     bundleName: bundleName)
+            changed = true
         }
+        return changed
     }
 
     static func copyAsset(source: URL = bundledPlayToolsFramework, target: URL, directoryName: String,
-                          component: String, pathExtension: String) throws -> URL {
+                          component: String, pathExtension: String) throws -> Bool {
         let directory = target.appendingPathComponent(directoryName)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
-        let target = directory
+        let destination = directory
                     .appendingPathComponent(component)
                     .appendingPathExtension(pathExtension)
 
-        let source = source
+        let sourceFile = source
                     .appendingPathComponent(directoryName)
                     .appendingPathComponent(component)
                     .appendingPathExtension(pathExtension)
-        do {
-            try FileManager.default.copyItem(at: source, to: target)
-        } catch {
-            try FileManager.default.removeItem(at: target)
-            try FileManager.default.copyItem(at: source, to: target)
+        if FileManager.default.fileExists(atPath: destination.path),
+           fileContentsMatch(sourceFile, destination) {
+            return false
         }
-        return target
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.copyItem(at: sourceFile, to: destination)
+        return true
+    }
+
+    private static func fileContentsMatch(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard let left = try? Data(contentsOf: lhs),
+              let right = try? Data(contentsOf: rhs) else {
+            return false
+        }
+        return left == right
+    }
+
+    private static func installImageFingerprint(of root: URL) throws -> String {
+        let manager = FileManager.default
+        let paths = try manager.subpathsOfDirectory(atPath: root.path).sorted()
+        var hasher = SHA256()
+        for relative in paths {
+            let item = root.appendingPathComponent(relative)
+            var isDirectory: ObjCBool = false
+            guard manager.fileExists(atPath: item.path, isDirectory: &isDirectory),
+                  !isDirectory.boolValue else {
+                continue
+            }
+            if relative.split(separator: "/").contains("_CodeSignature") {
+                continue
+            }
+            hasher.update(data: Data(relative.utf8))
+            hasher.update(data: Data([0]))
+            let bytes = try Data(contentsOf: item)
+            hasher.update(data: Macho.signatureStableImage(bytes))
+            hasher.update(data: Data([0]))
+        }
+        return hasher.finalize().map { String(format: "%02hhx", $0) }.joined()
+    }
+
+    private static func pluginStampURL(payload: URL, bundleName: String) -> URL {
+        let identity = SHA256.hash(data: Data(payload.standardizedFileURL.path.utf8))
+            .map { String(format: "%02hhx", $0) }
+            .joined()
+        return playCoverContainer
+            .appendingPathComponent("PluginStamps")
+            .appendingPathComponent(identity)
+            .appendingPathComponent(bundleName)
+            .appendingPathExtension("fingerprint")
+    }
+
+    private struct InstallRecord {
+        var source: String
+        var installed: String
+    }
+
+    private static func recordedInstallRecord(payload: URL, bundleName: String) -> InstallRecord? {
+        guard let text = try? String(contentsOf: pluginStampURL(payload: payload, bundleName: bundleName),
+                                     encoding: .utf8) else {
+            return nil
+        }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        guard lines.count >= 2 else { return nil }
+        return InstallRecord(source: lines[0], installed: lines[1])
+    }
+
+    private static func rememberInstallRecord(source: String,
+                                             installed: String,
+                                             payload: URL,
+                                             bundleName: String) throws {
+        let stamp = pluginStampURL(payload: payload, bundleName: bundleName)
+        try FileManager.default.createDirectory(at: stamp.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data("\(source)\n\(installed)\n".utf8).write(to: stamp, options: .atomic)
+    }
+
+    private static func codeSignatureValid(_ url: URL) -> Bool {
+        do {
+            _ = try Shell.run(print: false, "/usr/bin/codesign", "--verify", "--strict", url.path)
+            return true
+        } catch {
+            return false
+        }
     }
 
     static func injectInIPA(_ exec: URL, payload: URL) throws {
@@ -202,7 +311,7 @@ class PlayTools {
                         try FileManager.default.copyItem(at: tools, to: libraryTarget)
 
                         try libraryTarget.fixExecutable()
-                        try installPluginInIPA(payload)
+                        _ = try installPluginInIPA(payload)
                     } catch {
                         Log.shared.error(error)
                     }
@@ -221,8 +330,14 @@ class PlayTools {
                 do {
                     let pluginsUrl = exec.deletingLastPathComponent()
                         .appendingPathComponent("PlugIns")
-
-                    if FileManager.default.fileExists(atPath: pluginsUrl.path) {
+                    for name in playToolsPluginBundleNames() {
+                        let pluginUrl = pluginsUrl.appendingPathComponent(name)
+                        if FileManager.default.fileExists(atPath: pluginUrl.path) {
+                            try FileManager.default.removeItem(at: pluginUrl)
+                        }
+                    }
+                    if let leftover = try? FileManager.default.contentsOfDirectory(atPath: pluginsUrl.path),
+                       leftover.isEmpty {
                         try FileManager.default.removeItem(at: pluginsUrl)
                     }
                     try Shell.signApp(exec)
@@ -238,13 +353,13 @@ class PlayTools {
         try Macho.stripBinary(&binary)
         var result = false
         try _ = Macho.iterateLoadCommands(binary: binary) { offset, shouldSwap in
-            let loadCommand = binary.extract(load_command.self, offset: offset,
-                                             swap: shouldSwap ? swap_load_command:nil)
+            let loadCommand = try binary.extract(load_command.self, offset: offset,
+                                                 swap: shouldSwap ? swap_load_command:nil)
             if loadCommand.cmd == UInt32(LC_LOAD_DYLIB) {
-                let dylibCommand = binary.extract(dylib_command.self, offset: offset,
-                                                  swap: shouldSwap ? swap_dylib_command:nil)
+                let dylibCommand = try binary.extract(dylib_command.self, offset: offset,
+                                                      swap: shouldSwap ? swap_dylib_command:nil)
 
-                let dylibName = String(data: binary,
+                let dylibName = try String(data: binary,
                                        offset: offset,
                                        commandSize: Int(dylibCommand.cmdsize),
                                        loadCommandString: dylibCommand.dylib.name)
@@ -286,23 +401,44 @@ class PlayTools {
         try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
 
         let canonical = store.appendingPathComponent(sourceURL.lastPathComponent)
-        if FileManager.default.fileExists(atPath: canonical.path) {
-            try FileManager.default.removeItem(at: canonical)
+        let incoming = canonical.appendingPathExtension("incoming")
+        if FileManager.default.fileExists(atPath: incoming.path) {
+            try FileManager.default.removeItem(at: incoming)
         }
-        try FileManager.default.copyItem(at: sourceURL, to: canonical)
+        try FileManager.default.copyItem(at: sourceURL, to: incoming)
 
         do {
-            // Validate & convert the plugin
-            if try !Macho.isMachoValidArch(canonical) {
-                try Macho.convertMacho(canonical)
+            // Validate and convert before replacing a plugin that is already installed.
+            if try !Macho.isMachoValidArch(incoming) {
+                try Macho.convertMacho(incoming)
             }
         } catch {
-            try? FileManager.default.removeItem(at: canonical)
+            try? FileManager.default.removeItem(at: incoming)
             throw PlayCoverError.invalidUserDylib
         }
 
         // Downloaded files carry a quarantine flag that blocks dlopen(); best-effort clear it.
-        _ = try? Shell.run(print: false, "/usr/bin/xattr", "-d", "com.apple.quarantine", canonical.path)
+        _ = try? Shell.run(print: false, "/usr/bin/xattr", "-d", "com.apple.quarantine", incoming.path)
+
+        let backup = canonical.appendingPathExtension("previous")
+        if FileManager.default.fileExists(atPath: backup.path) {
+            try FileManager.default.removeItem(at: backup)
+        }
+        if FileManager.default.fileExists(atPath: canonical.path) {
+            try FileManager.default.moveItem(at: canonical, to: backup)
+        }
+        do {
+            try FileManager.default.moveItem(at: incoming, to: canonical)
+        } catch {
+            if FileManager.default.fileExists(atPath: backup.path) &&
+                !FileManager.default.fileExists(atPath: canonical.path) {
+                try? FileManager.default.moveItem(at: backup, to: canonical)
+            }
+            throw error
+        }
+        if FileManager.default.fileExists(atPath: backup.path) {
+            try? FileManager.default.removeItem(at: backup)
+        }
 
         try syncUserDylibs(bundleIdentifier: bundleIdentifier, into: appExecutable)
     }
@@ -316,24 +452,50 @@ class PlayTools {
     }
 
     // Resync
+    private static func playToolsPluginBundleNames() -> [String] {
+        var names = Set<String>(["AKInterface.bundle"])
+        let pluginsSource = bundledPlayToolsFramework.appendingPathComponent("PlugIns")
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: pluginsSource.path) {
+            for entry in entries where (entry as NSString).pathExtension == "bundle" {
+                names.insert(entry)
+            }
+        }
+        return names.sorted()
+    }
+
     static func syncUserDylibs(bundleIdentifier: String, into appExecutable: URL) throws {
         let targetDirectory = appExecutable.deletingLastPathComponent()
             .appendingPathComponent("Frameworks")
             .appendingPathComponent("UserPlugins")
 
-        if FileManager.default.fileExists(atPath: targetDirectory.path) {
-            try FileManager.default.removeItem(at: targetDirectory)
+        var changedBundle = false
+        do {
+            if FileManager.default.fileExists(atPath: targetDirectory.path) {
+                try FileManager.default.removeItem(at: targetDirectory)
+                changedBundle = true
+            }
+
+            let dylibs = userDylibs(bundleIdentifier: bundleIdentifier)
+            if !dylibs.isEmpty {
+                try FileManager.default.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
+                changedBundle = true
+                for source in dylibs {
+                    let target = targetDirectory.appendingPathComponent(source.lastPathComponent)
+                    try FileManager.default.copyItem(at: source, to: target)
+                    try target.fixExecutable()
+                    try Shell.signMacho(target)
+                }
+            }
+        } catch {
+            if changedBundle {
+                try? Shell.signApp(appExecutable)
+            }
+            throw error
         }
-
-        let dylibs = userDylibs(bundleIdentifier: bundleIdentifier)
-        guard !dylibs.isEmpty else { return }
-
-        try FileManager.default.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
-        for source in dylibs {
-            let target = targetDirectory.appendingPathComponent(source.lastPathComponent)
-            try FileManager.default.copyItem(at: source, to: target)
-            try target.fixExecutable()
-            try Shell.signMacho(target)
+        if changedBundle {
+            // codesign -dv still reports Info.plist entries after nested code changes,
+            // so launch will not repair this seal on its own.
+            try Shell.signApp(appExecutable)
         }
     }
 

@@ -124,15 +124,29 @@ class PlayApp: BaseApp {
         settings.sync()
 
         // Assemble PlugIns/localizations before signing so the seal covers the final bundle.
+        var resourcesChanged = false
         if hasPlayTools() {
-            try PlayTools.installPluginInIPA(url)
+            resourcesChanged = try PlayTools.installPluginInIPA(url)
         }
 
+        var verifiedWithoutModification = false
         if try !Entitlements.areEntitlementsValid(app: self) {
-            sign()
-        }
-        if try !isInfoPlistSigned() {
+            try sign()
+        } else if resourcesChanged {
+            // codesign -dv still reports Info.plist entries after a resource changes.
             try Shell.signApp(executable)
+        } else if !isBundleSignatureValid() {
+            try Shell.signApp(executable)
+        } else if try !isInfoPlistSigned() {
+            try Shell.signApp(executable)
+        } else {
+            verifiedWithoutModification = true
+        }
+        if !verifiedWithoutModification {
+            guard isBundleSignatureValid() else {
+                Log.shared.error("The app signature is still invalid after signing, so launch was stopped.")
+                return false
+            }
         }
 
         // LaunchServices opens aliasURL. Rebuild after inject/sign so the copied
@@ -449,6 +463,17 @@ extension PlayApp {
         try Shell.run("/usr/bin/codesign", "-dv", executable.path).contains("Info.plist entries")
     }
 
+    func isBundleSignatureValid() -> Bool {
+        let bundle = executable.deletingLastPathComponent()
+        do {
+            _ = try Shell.run(print: false, "/usr/bin/codesign",
+                              "--verify", "--deep", "--strict", bundle.path)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func showInFinder() {
         URL(fileURLWithPath: url.path).showInFinderAndSelectLastComponent()
     }
@@ -472,19 +497,19 @@ extension PlayApp {
         AppsVM.shared.fetchApps()
     }
 
-    func sign() {
+    func sign() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+        let tmpEnts = tmpDir
+            .appendingEscapedPathComponent(ProcessInfo().globallyUniqueString)
+            .appendingPathExtension("plist")
         do {
-            let tmpDir = FileManager.default.temporaryDirectory
-            let tmpEnts = tmpDir
-                .appendingEscapedPathComponent(ProcessInfo().globallyUniqueString)
-                .appendingPathExtension("plist")
             let conf = try Entitlements.composeEntitlements(self)
             try conf.store(tmpEnts)
             try Shell.signAppWith(executable, entitlements: tmpEnts)
             try FileManager.default.removeItem(at: tmpEnts)
         } catch {
-            print(error)
-            Log.shared.error(error)
+            try? FileManager.default.removeItem(at: tmpEnts)
+            throw error
         }
     }
 }
