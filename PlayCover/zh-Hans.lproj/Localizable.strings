@@ -316,6 +316,7 @@
 "settings.playChain.help" = "在此应用启用 PlayChain 将使应用（部分）使用 Apple Keychain 服务";
 "settings.playChain.debugging" = "PlayChain 调试";
 "settings.maaTools.portInUse" = "MaaTools 端口已被占用，重启应用前可能需要更换端口。";
+"settings.toggle.mtlCapture" = "从 Metal 抓取";
 "playapp.noSources.title" = "没有已安装的 IPA";
 "playapp.noSources.subtitle" = "当前你没有安装任何 IPA。点击下面的按钮来导入一个。";
 "settings.tab.bypasses" = "绕过";

@@ -919,6 +919,9 @@ struct BypassesView: View {
                     }
                     .disabled(!settings.settings.maaTools)
                     Spacer()
+                    Toggle("settings.toggle.mtlCapture", isOn: $settings.settings.enableMetalCapture)
+                        .disabled(!settings.settings.maaTools)
+                    Spacer()
                 }
                 if showsMaaToolsPortWarning {
                     HStack {
