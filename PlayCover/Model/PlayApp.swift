@@ -4,6 +4,7 @@
 //
 
 import Cocoa
+import CryptoKit
 import Foundation
 import IOKit.pwr_mgt
 
@@ -129,24 +130,9 @@ class PlayApp: BaseApp {
             resourcesChanged = try PlayTools.installPluginInIPA(url)
         }
 
-        var verifiedWithoutModification = false
-        if try !Entitlements.areEntitlementsValid(app: self) {
-            try sign()
-        } else if resourcesChanged {
-            // codesign -dv still reports Info.plist entries after a resource changes.
-            try Shell.signApp(executable)
-        } else if !isBundleSignatureValid() {
-            try Shell.signApp(executable)
-        } else if try !isInfoPlistSigned() {
-            try Shell.signApp(executable)
-        } else {
-            verifiedWithoutModification = true
-        }
-        if !verifiedWithoutModification {
-            guard isBundleSignatureValid() else {
-                Log.shared.error("The app signature is still invalid after signing, so launch was stopped.")
-                return false
-            }
+        guard try ensureValidBundleSignature(resourcesChanged: resourcesChanged) else {
+            Log.shared.error("The app signature is still invalid after signing, so launch was stopped.")
+            return false
         }
 
         // LaunchServices opens aliasURL. Rebuild after inject/sign so the copied
@@ -440,6 +426,7 @@ extension PlayApp {
             }
 
             do {
+                invalidateBundleSignatureStamp()
                 try Shell.signApp(executable)
             } catch {
                 Log.shared.error(error)
@@ -457,6 +444,175 @@ extension PlayApp {
 extension PlayApp {
     func hasAlias() -> Bool {
         FileManager.default.fileExists(atPath: aliasURL.path)
+    }
+
+    private struct BundleSignatureInfo {
+        let infoPlistSigned: Bool
+        let cdHash: String?
+    }
+
+    private func ensureValidBundleSignature(resourcesChanged: Bool) throws -> Bool {
+        let signatureInfo = inspectBundleSignature()
+        let currentStamp = signatureInfo.infoPlistSigned
+            ? signatureInfo.cdHash.flatMap { bundleSignatureStamp(cdHash: $0) }
+            : nil
+        let cachedSignatureValid = currentStamp != nil
+            && currentStamp == recordedBundleSignatureStamp()
+
+        var verifiedWithoutModification = false
+        if try !Entitlements.areEntitlementsValid(app: self) {
+            try sign()
+        } else if resourcesChanged {
+            // codesign -dv still reports Info.plist entries after a resource changes.
+            try Shell.signApp(executable)
+        } else if cachedSignatureValid {
+            verifiedWithoutModification = true
+        } else if !isBundleSignatureValid() {
+            try Shell.signApp(executable)
+        } else if !signatureInfo.infoPlistSigned {
+            try Shell.signApp(executable)
+        } else {
+            verifiedWithoutModification = true
+            if let currentStamp {
+                rememberBundleSignatureStamp(currentStamp)
+            }
+        }
+
+        if !verifiedWithoutModification {
+            guard isBundleSignatureValid() else {
+                return false
+            }
+            let refreshedInfo = inspectBundleSignature()
+            if refreshedInfo.infoPlistSigned,
+               let refreshedCDHash = refreshedInfo.cdHash,
+               let refreshedStamp = bundleSignatureStamp(cdHash: refreshedCDHash) {
+                rememberBundleSignatureStamp(refreshedStamp)
+            }
+        }
+        return true
+    }
+
+    private func inspectBundleSignature() -> BundleSignatureInfo {
+        guard let output = try? Shell.run(print: false, "/usr/bin/codesign", "-dvv", executable.path) else {
+            return BundleSignatureInfo(infoPlistSigned: false, cdHash: nil)
+        }
+        let infoPlistSigned = output.contains("Info.plist entries")
+        var cdHash: String?
+        for line in output.split(whereSeparator: \.isNewline) where line.hasPrefix("CDHash=") {
+            cdHash = String(line.dropFirst("CDHash=".count)).trimmingCharacters(in: .whitespaces)
+            break
+        }
+        return BundleSignatureInfo(infoPlistSigned: infoPlistSigned, cdHash: cdHash)
+    }
+
+    private func bundleSignatureStampURL() -> URL {
+        let bundle = executable.deletingLastPathComponent()
+        let identity = SHA256.hash(data: Data(bundle.standardizedFileURL.path.utf8))
+            .map { String(format: "%02hhx", $0) }
+            .joined()
+        return PlayTools.playCoverContainer
+            .appendingPathComponent("BundleSignatureStamps")
+            .appendingPathComponent(identity)
+            .appendingPathExtension("stamp")
+    }
+
+    private func recordedBundleSignatureStamp() -> String? {
+        guard let text = try? String(contentsOf: bundleSignatureStampURL(), encoding: .utf8) else {
+            return nil
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    func invalidateBundleSignatureStamp() {
+        FileManager.default.delete(at: bundleSignatureStampURL())
+    }
+
+    private func rememberBundleSignatureStamp(_ stamp: String) {
+        let stampURL = bundleSignatureStampURL()
+        do {
+            try FileManager.default.createDirectory(
+                at: stampURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("\(stamp)\n".utf8).write(to: stampURL, options: .atomic)
+        } catch {
+            Log.shared.log("Failed to persist bundle signature stamp: \(error.localizedDescription)")
+        }
+    }
+
+    private func bundleSignatureStamp(cdHash: String) -> String? {
+        let bundle = executable.deletingLastPathComponent()
+        var hasher = SHA256()
+        hasher.update(data: Data("v1\n\(cdHash)\n".utf8))
+
+        let requiredPaths = [
+            executable,
+            bundle.appendingPathComponent("Info.plist"),
+            bundle.appendingPathComponent("_CodeSignature").appendingPathComponent("CodeResources")
+        ]
+        for path in requiredPaths {
+            guard hashFileMetadata(at: path, label: path.lastPathComponent, into: &hasher) else {
+                return nil
+            }
+        }
+
+        _ = hashFileMetadata(at: bundle, label: "bundle-root", into: &hasher)
+        hashDirectoryEntries(
+            at: bundle.appendingPathComponent("PlugIns"),
+            label: "PlugIns",
+            inspectNestedBundles: true,
+            into: &hasher
+        )
+        hashDirectoryEntries(
+            at: bundle.appendingPathComponent("Frameworks"),
+            label: "Frameworks",
+            inspectNestedBundles: false,
+            into: &hasher
+        )
+        hashDirectoryEntries(
+            at: bundle.appendingPathComponent("Frameworks").appendingPathComponent("UserPlugins"),
+            label: "UserPlugins",
+            inspectNestedBundles: false,
+            into: &hasher
+        )
+
+        return hasher.finalize().map { String(format: "%02hhx", $0) }.joined()
+    }
+
+    private func hashDirectoryEntries(at directory: URL,
+                                      label: String,
+                                      inspectNestedBundles: Bool,
+                                      into hasher: inout SHA256) {
+        let manager = FileManager.default
+        guard hashFileMetadata(at: directory, label: label, into: &hasher),
+              let names = try? manager.contentsOfDirectory(atPath: directory.path).sorted() else {
+            hasher.update(data: Data("\(label):missing\n".utf8))
+            return
+        }
+        for name in names {
+            let child = directory.appendingPathComponent(name)
+            _ = hashFileMetadata(at: child, label: "\(label)/\(name)", into: &hasher)
+            if inspectNestedBundles && name.hasSuffix(".bundle") {
+                let codeRes = child.appendingPathComponent("_CodeSignature")
+                    .appendingPathComponent("CodeResources")
+                let infoPlist = child.appendingPathComponent("Info.plist")
+                _ = hashFileMetadata(at: codeRes, label: "\(label)/\(name)/CodeResources", into: &hasher)
+                _ = hashFileMetadata(at: infoPlist, label: "\(label)/\(name)/Info.plist", into: &hasher)
+            }
+        }
+    }
+
+    private func hashFileMetadata(at url: URL, label: String, into hasher: inout SHA256) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            return false
+        }
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        let entry = "\(label)|\(size)|\(mtime.bitPattern)|\(inode)\n"
+        hasher.update(data: Data(entry.utf8))
+        return true
     }
 
     func isInfoPlistSigned() throws -> Bool {
@@ -493,11 +649,13 @@ extension PlayApp {
     }
 
     func deleteApp() {
+        invalidateBundleSignatureStamp()
         FileManager.default.delete(at: URL(fileURLWithPath: url.path))
         AppsVM.shared.fetchApps()
     }
 
     func sign() throws {
+        invalidateBundleSignatureStamp()
         let tmpDir = FileManager.default.temporaryDirectory
         let tmpEnts = tmpDir
             .appendingEscapedPathComponent(ProcessInfo().globallyUniqueString)

@@ -124,6 +124,7 @@ class Installer {
                             InstallPreferences.shared.useNativeMacOSScalingForNewApps
                     }
                     installedApp.applyNativeMacOSScaling()
+                    installedApp.invalidateBundleSignatureStamp()
                     try installedApp.sign()
                 }
 
