@@ -226,6 +226,7 @@
 "settings.playChain.enable" = "Enable PlayChain (Experimental)";
 "settings.playChain.help" = "Enable PlayChain support for this application, allowing it to (partially) use Apple Keychain Services";
 "settings.playChain.debugging" = "PlayChain debugging";
+"settings.stepper.maaToolsPort" = "Port:";
 "settings.maaTools.portInUse" = "MaaTools port is already in use. The app may need another port before restart.";
 "settings.toggle.mtlCapture" = "Capture from Metal";
 "settings.toggle.introspection" = "Insert Introspection libraries";

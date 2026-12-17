@@ -910,7 +910,7 @@ struct BypassesView: View {
                 HStack {
                     Toggle("MaaTools", isOn: $settings.settings.maaTools)
                     Spacer()
-                    Text("Port:")
+                    Text("settings.stepper.maaToolsPort")
                     Stepper(value: $settings.settings.maaToolsPort, in: 1024 ... 65535) {
                         TextField("MaaTools Port",
                                   value: $settings.settings.maaToolsPort,
